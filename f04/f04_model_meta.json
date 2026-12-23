@@ -1,0 +1,64 @@
+{
+  "name": "F04 北斗终端参考图比对模型",
+  "model_version": "f04_hybrid_v0",
+  "classes": [
+    "正常",
+    "拆卸",
+    "损毁",
+    "遮挡",
+    "屏蔽"
+  ],
+  "class_en": [
+    "Normal",
+    "Remove",
+    "Damage",
+    "Block",
+    "Shield"
+  ],
+  "roi_norm": [
+    0.15,
+    0.03,
+    0.85,
+    0.98
+  ],
+  "crop_size": 256,
+  "input_size": 224,
+  "preprocess": "align_arrays(ref,cur) -> crop ROI -> resize 224; ImageNet mean/std",
+  "backends": {
+    "rknn": {
+      "file": "model/f04_hybrid_rk3588_fp16.rknn",
+      "sha256": "d63d6a2ea945ed0226e7be2fa2451fbab72b42f5d55e20a82467ba46df767c55",
+      "target": "rk3588",
+      "input": "uint8 RGB NHWC 1x224x448 (ref left, cur right); mean/std embedded in RKNN"
+    },
+    "onnx": {
+      "file": "model/model_f04_combined_448x224.onnx",
+      "sha256": "8271baf7fa2e26c2c6c8e26343beadcca7b11978cb0a58c83bfbfedd81b68ee8",
+      "input": "float32 NCHW 1x3x224x448 (ref left, cur right), RGB/255 then ImageNet normalize"
+    }
+  },
+  "output": "5-class softmax probabilities; decision layer outputs status/decision/event/level/evidence",
+  "thresholds": {
+    "normal": {
+      "conf": 0.45,
+      "margin": 0.08
+    },
+    "remove_damage": {
+      "conf": 0.48,
+      "margin": 0.15
+    },
+    "block": {
+      "conf": 0.75,
+      "margin": 0.2
+    },
+    "shield": {
+      "conf": 0.55,
+      "margin": 0.15
+    }
+  },
+  "temporal": {
+    "confirm_frames": 3,
+    "same_event_cooldown_s": 21600
+  },
+  "training_data_note": "45 张 AI 生成图（9 环境 × 5 类）；OOF 5类 Acc 0.8889 / Macro-F1 0.8906；不是实船准确率；RKNN 仅 x86 仿真，未上板实测"
+}
