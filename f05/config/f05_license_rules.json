@@ -1,0 +1,12 @@
+{
+  "version": "F05-L01-v0.2",
+  "min_conf": 0.5,
+  "min_margin": 0.1,
+  "min_points": 20,
+  "min_duration_h": 6.0,
+  "confirm_windows": 3,
+  "cooldown_sec": 21600,
+  "max_license_types": 2,
+  "require_dates": true,
+  "high_risk_types": ["拖网", "张网"]
+}
