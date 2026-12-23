@@ -1,0 +1,373 @@
+{
+  "package": "F04_F05_RK3588",
+  "version": "1.0",
+  "created": "2026-12-21",
+  "target": "RK3588 (aarch64 Linux), Python 3.8+",
+  "model_versions": {
+    "F04": "f04_hybrid_v0 / f04_hybrid_rk3588_fp16.rknn",
+    "F05": "f05_beidou_7k_v0 / rule F05-L01-v0.2"
+  },
+  "demo_data": {
+    "f04_images": 45,
+    "f04_pairs": 45,
+    "f05_tracks": 6,
+    "f05_licenses": 6
+  },
+  "files": [
+    {
+      "path": "demo/f04/images/屏蔽1.png",
+      "bytes": 2721601,
+      "sha256": "3676d7bfd22c966f5dfaf8127074038b15440340d27fdbc87cf69f18b237fbd9"
+    },
+    {
+      "path": "demo/f04/images/屏蔽2.png",
+      "bytes": 2756536,
+      "sha256": "8af814ba0d5346d0c63b142c6ed846e4bf1ac037144d33f2a7cb016ac320916f"
+    },
+    {
+      "path": "demo/f04/images/屏蔽3.png",
+      "bytes": 2528545,
+      "sha256": "500f73b32fcc81c9747e56a208e9f6010171b7cc003c21c36ef453cfacd5d4ec"
+    },
+    {
+      "path": "demo/f04/images/屏蔽4.png",
+      "bytes": 2738008,
+      "sha256": "dc9834499a74d0bbebc3c7ccd647419b7b38cf8f8fc7f7dcb29c49143c725567"
+    },
+    {
+      "path": "demo/f04/images/屏蔽5.png",
+      "bytes": 2848378,
+      "sha256": "7a302b24712b982d268705a6825795d6701a323c9f74f2e4bd0655a226820b70"
+    },
+    {
+      "path": "demo/f04/images/屏蔽6.png",
+      "bytes": 2496738,
+      "sha256": "a1be563dfc159ffc07908d959d43c0e0d6e23263a6a6cf682f73516e3d2a16a2"
+    },
+    {
+      "path": "demo/f04/images/屏蔽7.png",
+      "bytes": 2624504,
+      "sha256": "3dea7dd5eb291e394fe06442bb11ba0b177c9f80014ed041776ef5d11781740b"
+    },
+    {
+      "path": "demo/f04/images/屏蔽8.png",
+      "bytes": 2772537,
+      "sha256": "92aad310bebde3032d5701e2d091f07053a4949d1feff993e7961817f01d2a5d"
+    },
+    {
+      "path": "demo/f04/images/屏蔽9.png",
+      "bytes": 2664748,
+      "sha256": "73bfa4d6a4f9a7cd8c6c498d280bcd052f0e14d05f6c42b5dee3c366cce214a5"
+    },
+    {
+      "path": "demo/f04/images/拆卸1.png",
+      "bytes": 2641920,
+      "sha256": "39f894a11522c89da5fc148a49e8cddda124f75d924a57e7d46e49c5d517bc2f"
+    },
+    {
+      "path": "demo/f04/images/拆卸2.png",
+      "bytes": 2766918,
+      "sha256": "2f150266c28b1a252d5886450f52f1f2576d1f27616ac535c9ab72182bbad8a1"
+    },
+    {
+      "path": "demo/f04/images/拆卸3.png",
+      "bytes": 2462578,
+      "sha256": "1f637476d8b9caddb8b2fff67850f4b9540c52b0af005afa885d520fab5d85de"
+    },
+    {
+      "path": "demo/f04/images/拆卸4.png",
+      "bytes": 2672023,
+      "sha256": "55792e7888da36fdb1e8120b75817e937de87fc0e61bbfc9f949f2178fa23877"
+    },
+    {
+      "path": "demo/f04/images/拆卸5.png",
+      "bytes": 2783175,
+      "sha256": "4c593b312581caa1658f7724c1e4e624186c777987a6eaed78432f8ae56574f1"
+    },
+    {
+      "path": "demo/f04/images/拆卸6.png",
+      "bytes": 2430444,
+      "sha256": "ab831f806c3aa134d627580f7dd9e41dc4d3310929472bfc63760d0b4b2cd531"
+    },
+    {
+      "path": "demo/f04/images/拆卸7.png",
+      "bytes": 2629767,
+      "sha256": "91f0461723feeefa7779bf109f695bdf388a2d562259635638ed20d861939f87"
+    },
+    {
+      "path": "demo/f04/images/拆卸8.png",
+      "bytes": 2722774,
+      "sha256": "667da595ac190910224eb0d961b5ec9c90377085d7ae07b87a3d129266210fb5"
+    },
+    {
+      "path": "demo/f04/images/拆卸9.png",
+      "bytes": 2580204,
+      "sha256": "85b3e44524b621ba686b6e24d6b0ebb50f86925b5fcc512bb866b14544ad5220"
+    },
+    {
+      "path": "demo/f04/images/损毁1.png",
+      "bytes": 2649663,
+      "sha256": "bbe0e2dfbfd8d43583602e1cf33a1b072913ab45e16178c26a3463e309f80ab7"
+    },
+    {
+      "path": "demo/f04/images/损毁2.png",
+      "bytes": 2762319,
+      "sha256": "73cf9adf58187c9a146165eaf2ed6e1ed3832758b9419acc7dc99e4acf1ed4d1"
+    },
+    {
+      "path": "demo/f04/images/损毁3.png",
+      "bytes": 2497259,
+      "sha256": "20dc0ef2731e4bd829982c315a3d38f565e6869826be814a8a35893736ae9aa5"
+    },
+    {
+      "path": "demo/f04/images/损毁4.png",
+      "bytes": 2720822,
+      "sha256": "bb4ce7f861dd9a35e2cf460ec0b9daf7566f9b5fa6deaa45e938e2866fbf6376"
+    },
+    {
+      "path": "demo/f04/images/损毁5.png",
+      "bytes": 2779708,
+      "sha256": "5bff112b8df94e565ea8a858c6b2edbf7e1d5a11ba8ff4f3752263a956135de2"
+    },
+    {
+      "path": "demo/f04/images/损毁6.png",
+      "bytes": 2564804,
+      "sha256": "1661a4c9d6e2b483c54f4855c0139d8dfa6cf925b754493bb4bf4a3f88af9033"
+    },
+    {
+      "path": "demo/f04/images/损毁7.png",
+      "bytes": 2665601,
+      "sha256": "00b90e732b00f4b1c070d654aae05cc17de2dd1ce0ffea15e81dad9b4aba42a1"
+    },
+    {
+      "path": "demo/f04/images/损毁8.png",
+      "bytes": 2894700,
+      "sha256": "59285d71ade102924583f50bceeba6a511b202b7e21f87d5559895662c4dd1c3"
+    },
+    {
+      "path": "demo/f04/images/损毁9.png",
+      "bytes": 2555460,
+      "sha256": "525268b91ad53d6648ec256c7d96e343854cfc5c60bd917fe4426775bcacf756"
+    },
+    {
+      "path": "demo/f04/images/正常1.png",
+      "bytes": 2711887,
+      "sha256": "6f133dae36379b3cab85f3b82c49e5a0f9c2e87453b7bbc180fb96b1573cb257"
+    },
+    {
+      "path": "demo/f04/images/正常2.png",
+      "bytes": 2740552,
+      "sha256": "3f0c822e02c88960a717ef8c07189cbf9220c6831e2a83b87d10fd317a052e97"
+    },
+    {
+      "path": "demo/f04/images/正常3.png",
+      "bytes": 2447796,
+      "sha256": "16323b5f6cbdc8f6a1e98b5c1c61b3c63342389046b9e06e6438ebcf5e93e579"
+    },
+    {
+      "path": "demo/f04/images/正常4.png",
+      "bytes": 2677857,
+      "sha256": "9cbc4401d184793f27812c4f47481b652847967eca1d4458c876d52f5bca00b4"
+    },
+    {
+      "path": "demo/f04/images/正常5.png",
+      "bytes": 2762074,
+      "sha256": "a575e0f89f295a99a99f77b75c29291ee2d8eeb2c5575ac2409e4623c4049805"
+    },
+    {
+      "path": "demo/f04/images/正常6.png",
+      "bytes": 2414268,
+      "sha256": "bb1b7881ce12d4b3559e174acc2070e0817c086f1a9377ae9f07e033fbda8640"
+    },
+    {
+      "path": "demo/f04/images/正常7.png",
+      "bytes": 2613177,
+      "sha256": "488e71e95f26766becdb4b021191e5da09fb33db3fd55c960cb1c7a24c814180"
+    },
+    {
+      "path": "demo/f04/images/正常8.png",
+      "bytes": 2951763,
+      "sha256": "f941d6f0bb7b9ddc75e922b72eaab8be427938a902e0cfcbf0820c238d01abf4"
+    },
+    {
+      "path": "demo/f04/images/正常9.png",
+      "bytes": 2407945,
+      "sha256": "6ad714a5448a343cc6f131bbb23e3083b40466272cce4abe2aa0cf3e7725d461"
+    },
+    {
+      "path": "demo/f04/images/遮挡1.png",
+      "bytes": 2722731,
+      "sha256": "014234e2b91a8991326ebe8fed8d7a997bba42204a6708182d216e3da1f4e37a"
+    },
+    {
+      "path": "demo/f04/images/遮挡2.png",
+      "bytes": 2825756,
+      "sha256": "f6499cb27064494b0beda6da9b1bdf04a2cc9c13b9b505e9626bcac913c10312"
+    },
+    {
+      "path": "demo/f04/images/遮挡3.png",
+      "bytes": 2429406,
+      "sha256": "786cc77ec1cf82742c7a94c20188ba9246b4b406c20b55affd68b9f5c8a3b1cc"
+    },
+    {
+      "path": "demo/f04/images/遮挡4.png",
+      "bytes": 2799794,
+      "sha256": "9556d813c1b4f44059a7a70dc17081728c7c8821a25bea76a4723fadd8ea188a"
+    },
+    {
+      "path": "demo/f04/images/遮挡5.png",
+      "bytes": 2773078,
+      "sha256": "e18cdd5aadbae3ce0a4b46253fca75df60f076ea58a144f086b0406ee044bbe9"
+    },
+    {
+      "path": "demo/f04/images/遮挡6.png",
+      "bytes": 2528261,
+      "sha256": "6daaf285d65c737d1c8cdb9b57d90d54e5e53178ae45d9cb97eb497a2d0abcd1"
+    },
+    {
+      "path": "demo/f04/images/遮挡7.png",
+      "bytes": 2839120,
+      "sha256": "ab9755a18e4b5c5b951cf048daeaaab14a01a3686df654ffc32528a3fd4a0e00"
+    },
+    {
+      "path": "demo/f04/images/遮挡8.png",
+      "bytes": 2792748,
+      "sha256": "13c320db99cd67cccbc060bd6291a43916553f8623cf6ac7ae857e9a9ec94e8a"
+    },
+    {
+      "path": "demo/f04/images/遮挡9.png",
+      "bytes": 2353731,
+      "sha256": "e746dc2dba404dba32451d204331c7b3d40a3b9d9135089b84ed0b55588c752e"
+    },
+    {
+      "path": "demo/f04/pairs.csv",
+      "bytes": 1571,
+      "sha256": "1aa341867d83377aae52aab705c1c6fc31bcc13040b1274dd608ee6fbfff966c"
+    },
+    {
+      "path": "demo/f05/licenses/demo_01_拖网.json",
+      "bytes": 189,
+      "sha256": "65f7bd8d5a594d38070e5f1ed543ab8a9f54400bdd7b5fc1e25a3bec3e10a048"
+    },
+    {
+      "path": "demo/f05/licenses/demo_02_拖网.json",
+      "bytes": 189,
+      "sha256": "feb5d76881bdcf2941fa04f16d251fe731f58e7c911bc28ca6eab9d4f5af7388"
+    },
+    {
+      "path": "demo/f05/licenses/demo_03_围网.json",
+      "bytes": 189,
+      "sha256": "735606cfd6ea7873d4eef58ac913cec1a18097c74228f7909e7d95581f17cd1e"
+    },
+    {
+      "path": "demo/f05/licenses/demo_04_围网.json",
+      "bytes": 189,
+      "sha256": "d4018047dac7a0a8380bfd6c2d178f9ffbdb5ffc5da2bc24dc01fdf6dd7a5daf"
+    },
+    {
+      "path": "demo/f05/licenses/demo_05_刺网.json",
+      "bytes": 189,
+      "sha256": "01b7a8ab15f253ff88ac5ba668272914589d80e858b2890e51364f3a8ef9e177"
+    },
+    {
+      "path": "demo/f05/licenses/demo_06_刺网.json",
+      "bytes": 189,
+      "sha256": "8d4636a3522bf237aa868e3f6f479fb086a4f84d5d91c4ecc2ed519df7ecc56e"
+    },
+    {
+      "path": "demo/f05/tracks/demo_01_拖网_18508.csv",
+      "bytes": 34410,
+      "sha256": "37c792936937b1862ee6f6cf63527407dfc91225437b5d3827dd1d2704fb6b82"
+    },
+    {
+      "path": "demo/f05/tracks/demo_02_拖网_18396.csv",
+      "bytes": 24132,
+      "sha256": "afca122dfb597e97e71c51c1a58af0b2856cd6f9ee9774b2a14a1e30c1f693ed"
+    },
+    {
+      "path": "demo/f05/tracks/demo_03_围网_18608.csv",
+      "bytes": 59664,
+      "sha256": "27c3c2fec9c3d3c7b1c40f9a4aaf933cf7ef409067863f7d4c18531e7fcd701b"
+    },
+    {
+      "path": "demo/f05/tracks/demo_04_围网_18428.csv",
+      "bytes": 72992,
+      "sha256": "9be649dd6fec2db1cdb368d58d9620013773432b72bb29d73941ed33206a224e"
+    },
+    {
+      "path": "demo/f05/tracks/demo_05_刺网_18430.csv",
+      "bytes": 91455,
+      "sha256": "04fd20197f780de15c255f202a96c22d76edd05721722b47240a40cead7604a7"
+    },
+    {
+      "path": "demo/f05/tracks/demo_06_刺网_18421.csv",
+      "bytes": 61210,
+      "sha256": "5c9434c59295bf052a12e9e4425a36ae1c9b268e8fccaf5e978864624a281ae6"
+    },
+    {
+      "path": "f04/f04_alignment.py",
+      "bytes": 2481,
+      "sha256": "33ee583954cd132567fb71f02a75b6252424c6fb9ad4ccf54f83aa636472d905"
+    },
+    {
+      "path": "f04/f04_infer.py",
+      "bytes": 17797,
+      "sha256": "e394f30dee3b72f754c2cbd5ea065312ee90b0f8b177ed80fc1e1fe58f16d53f"
+    },
+    {
+      "path": "f04/f04_model_meta.json",
+      "bytes": 1711,
+      "sha256": "b53b9bc9224bff024edbc62f6fdd8b7459380c8a761a34b1c2c42881e0bf8e98"
+    },
+    {
+      "path": "f04/model/f04_hybrid_rk3588_fp16.rknn",
+      "bytes": 5410289,
+      "sha256": "d63d6a2ea945ed0226e7be2fa2451fbab72b42f5d55e20a82467ba46df767c55"
+    },
+    {
+      "path": "f04/model/model_f04_combined_448x224.onnx",
+      "bytes": 4953902,
+      "sha256": "8271baf7fa2e26c2c6c8e26343beadcca7b11978cb0a58c83bfbfedd81b68ee8"
+    },
+    {
+      "path": "f05/config/f05_license_rules.json",
+      "bytes": 260,
+      "sha256": "6a98c51a2e45a05127585bbe50cc8a665d5bea9525c2e8be0940c1266dbc6d73"
+    },
+    {
+      "path": "f05/f05_features.py",
+      "bytes": 21459,
+      "sha256": "3ab4e4a3e6399a66948097f4a0176f1e8d147de0d396accee60c6b20ecd3ce55"
+    },
+    {
+      "path": "f05/f05_inference.py",
+      "bytes": 10078,
+      "sha256": "8596f69545d1e76a47247dca22b22fc10e7a82f252f5ac6e4f137ca5ee109308"
+    },
+    {
+      "path": "f05/f05_license_rules.py",
+      "bytes": 18803,
+      "sha256": "1d4aef1defa18086bd9fe1823919893524cb7e8793be66c6f8a59874dacc5c8a"
+    },
+    {
+      "path": "f05/model/model_best.txt",
+      "bytes": 4315026,
+      "sha256": "0749abb86b320f3274568dfd7744bb864a8401c86e1014d4bcc94ae62bdbd846"
+    },
+    {
+      "path": "f05/model/model_meta.json",
+      "bytes": 4068,
+      "sha256": "ce4bd97f88016960539793905cedb423df85afaf007f734a8e8ea4959c79e888"
+    },
+    {
+      "path": "README_RK3588_部署与集成.md",
+      "bytes": 17700,
+      "sha256": "0aa314bd148cab1c03403480a742d5907e8d474bb28f856c43538007a566b3b3"
+    },
+    {
+      "path": "requirements.txt",
+      "bytes": 401,
+      "sha256": "2fdad607b43ac2f8ccd5a03a2cfd8e2b15d318ac398c4d1fe0f719b90137399b"
+    }
+  ]
+}

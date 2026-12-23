@@ -1,0 +1,11 @@
+# F04 / F05 standalone inference dependencies
+# Python 3.8+ (validated on Python 3.12.14 / x86_64)
+numpy>=1.24
+opencv-python-headless>=4.8
+pandas>=2.0
+scipy>=1.10
+lightgbm>=4.0
+# Optional: F04 ONNX fallback on x86 or boards without RKNN runtime
+onnxruntime>=1.16
+# RK3588 only: install rknnlite from the Rockchip RKNN Toolkit2 Lite wheel
+# matching the board's librknnrt.so. It is not a PyPI package.
