@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""F04 北斗终端参考图比对 - RK3588 部署推理接口（独立运行，无平台依赖）。
+"""F04 北斗终端参考图比对 - RK3588 部署推理接口（P0 升级版，独立运行，无平台依赖）。
 
-后端优先级：RKNN FP16（板端）→ ONNX（x86/回退）。
-输入为 BGR 图像（numpy array 或图片路径）；先 ORB 配准、固定 ROI 裁剪，再送入模型。
-输出 5 类概率、置信度、变化证据与 normal/review/alarm 决策。
+升级要点（保持与原接口/输出字段 100% 兼容）：
+1. 配合新版 f04_alignment：支持 CLAHE、背景掩膜配准、USAC_MAGSAC 与单应矩阵畸变校验。
+2. 物理证据交叉校验（fuse_decision）：将 edge_disappearance / hist_corr / high_freq_ratio /
+   specular_ratio_delta / sat_drop / ssim 等证据真正接入决策层，抑制模型单点误报与漏报。
+3. ReferenceBank 特征缓存与归一化评分：缓存参考图 ORB 描述子避免重复计算，改用匹配率
+   结合 time/weather 元数据选图。
+
+证据门模式（F04Service evidence_gate / CLI --evidence-gate）：
+- shadow（默认）：只记录 evidence_flags 与 would_override，决策仍按原阈值；
+  fuse_decision 的物理证据阈值未经实船数据校准，先影子运行统计降级对错。
+- enforce：证据冲突时把 alarm/normal 降级为 review（只降级、绝不升级出新告警）。
+- off：完全不用证据门（等价旧版决策）。
 """
 from __future__ import annotations
 
@@ -16,13 +25,13 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from f04_alignment import align_arrays  # noqa: E402
+from f04_alignment import align_arrays, extract_orb_features  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_RKNN = ROOT / "model" / "f04_hybrid_rk3588_fp16.rknn"
@@ -78,17 +87,28 @@ def ssim_gray(a, b):
 def evidence(ref_crop, cur_crop, meta):
     g1 = cv2.cvtColor(ref_crop, cv2.COLOR_BGR2GRAY)
     g2 = cv2.cvtColor(cur_crop, cv2.COLOR_BGR2GRAY)
+    hsv1 = cv2.cvtColor(ref_crop, cv2.COLOR_BGR2HSV)
+    hsv2 = cv2.cvtColor(cur_crop, cv2.COLOR_BGR2HSV)
+
     diff = cv2.absdiff(g1, g2)
     diff_blur = cv2.GaussianBlur(diff, (5, 5), 0)
     e1 = cv2.Canny(g1, 50, 150)
     e2 = cv2.Canny(g2, 50, 150)
     lost = (e1 > 0) & (cv2.dilate(e2, np.ones((5, 5), np.uint8)) == 0)
-    h1 = cv2.calcHist([cv2.cvtColor(ref_crop, cv2.COLOR_BGR2HSV)], [0, 1], None, [32, 32], [0, 180, 0, 256])
-    h2 = cv2.calcHist([cv2.cvtColor(cur_crop, cv2.COLOR_BGR2HSV)], [0, 1], None, [32, 32], [0, 180, 0, 256])
+
+    h1 = cv2.calcHist([hsv1], [0, 1], None, [32, 32], [0, 180, 0, 256])
+    h2 = cv2.calcHist([hsv2], [0, 1], None, [32, 32], [0, 180, 0, 256])
     cv2.normalize(h1, h1)
     cv2.normalize(h2, h2)
+
     lap1 = float(cv2.Laplacian(g1, cv2.CV_64F).var())
     lap2 = float(cv2.Laplacian(g2, cv2.CV_64F).var())
+
+    # 金属/锡纸屏蔽辅助线索：高亮低饱和像素比例增量 & 平均饱和度下降
+    spec1 = float(((hsv1[:, :, 2] >= 200) & (hsv1[:, :, 1] <= 55)).mean())
+    spec2 = float(((hsv2[:, :, 2] >= 200) & (hsv2[:, :, 1] <= 55)).mean())
+    sat_drop = float(hsv1[:, :, 1].mean() - hsv2[:, :, 1].mean()) / 255.0
+
     return {
         "ssim": round(ssim_gray(g1, g2), 4),
         "mean_abs_diff": round(float(diff.mean()), 3),
@@ -96,9 +116,116 @@ def evidence(ref_crop, cur_crop, meta):
         "edge_disappearance": round(float(lost.sum() / max(int((e1 > 0).sum()), 1)), 4),
         "hist_corr": round(float(cv2.compareHist(h1, h2, cv2.HISTCMP_CORREL)), 4),
         "high_freq_ratio": round(lap2 / max(lap1, 1e-6), 4),
+        "specular_ratio_delta": round(spec2 - spec1, 4),
+        "sat_drop": round(sat_drop, 4),
         "aligned": bool(meta.get("aligned", False)),
+        "align_mode": str(meta.get("align_mode", "unknown")),
+        "h_check": str(meta.get("h_check", "unknown")),
         "orb_matches": int(meta.get("matches", 0)),
+        "orb_inliers": int(meta.get("inliers", 0)),
+        "inlier_ratio": float(meta.get("inlier_ratio", 0.0)),
     }
+
+
+
+def _threshold_decision(name: str, conf: float, margin: float, ev: dict, align_meta: dict):
+    """旧版纯阈值决策（shadow/off 模式与回滚基准）。"""
+    if align_meta.get("aligned") and ev["ssim"] >= 0.985 and ev["change_area_ratio"] <= 0.005:
+        return "正常", "normal"
+    if not align_meta.get("aligned"):
+        return "camera_moved", "review"
+    if name == "正常":
+        return ("正常", "normal") if conf >= 0.45 and margin >= 0.08 else ("review", "review")
+    if name in ("拆卸", "损毁"):
+        return (name, "alarm") if conf >= 0.48 and margin >= 0.15 else ("review", "review")
+    if name == "遮挡":
+        return (name, "alarm") if conf >= 0.75 and margin >= 0.20 else ("review", "review")
+    if name == "屏蔽":
+        return (name, "alarm") if conf >= 0.55 and margin >= 0.15 else ("review", "review")
+    return "review", "review"
+
+
+def fuse_decision(
+    name: str,
+    conf: float,
+    margin: float,
+    ev: dict,
+    align_meta: dict,
+) -> Tuple[str, str, Optional[str], List[str]]:
+    """融合模型概率与物理证据，返回 (status, decision, override_tag, flags)。"""
+    flags: List[str] = []
+
+    if align_meta.get("aligned") and ev["ssim"] >= 0.985 and ev["change_area_ratio"] <= 0.005:
+        return "正常", "normal", "near_identical", ["ssim_near_identical"]
+
+    if not align_meta.get("aligned"):
+        flags.append(f"align_failed:{align_meta.get('h_check', 'unknown')}")
+        return "camera_moved", "review", None, flags
+
+    # 计算物理证据风险标志
+    high_change = (ev["ssim"] < 0.65 and ev["change_area_ratio"] > 0.45 and ev["edge_disappearance"] > 0.50)
+    very_low_change = (ev["ssim"] >= 0.90 and ev["change_area_ratio"] <= 0.03 and ev["edge_disappearance"] <= 0.12)
+    occlusion_clue = (ev["high_freq_ratio"] < 0.55 or ev["hist_corr"] < 0.45 or ev["edge_disappearance"] >= 0.40)
+    shield_clue = (ev["specular_ratio_delta"] >= 0.06 or ev["sat_drop"] >= 0.08 or ev["edge_disappearance"] >= 0.30)
+
+    if high_change:
+        flags.append("phys_high_change")
+    if very_low_change:
+        flags.append("phys_very_low_change")
+    if occlusion_clue:
+        flags.append("phys_occlusion_clue")
+    if shield_clue:
+        flags.append("phys_shield_clue")
+
+    # 1. 模型判正常
+    if name == "正常":
+        if conf >= 0.45 and margin >= 0.08:
+            if high_change:
+                flags.append("conflict:normal_vs_high_change")
+                return "review", "review", "high_change_conflict", flags
+            return "正常", "normal", None, flags
+        return "review", "review", None, flags
+
+    # 2. 模型判拆卸 / 损毁
+    if name in ("拆卸", "损毁"):
+        if conf >= 0.48 and margin >= 0.15:
+            if very_low_change:
+                flags.append("conflict:alarm_vs_low_change")
+                return "review", "review", "low_change_conflict", flags
+            if ev["edge_disappearance"] >= 0.35 or ev["change_area_ratio"] >= 0.20:
+                flags.append("phys_corroborated")
+            return name, "alarm", None, flags
+        return "review", "review", None, flags
+
+    # 3. 模型判遮挡
+    if name == "遮挡":
+        if conf >= 0.75 and margin >= 0.20:
+            if very_low_change:
+                flags.append("conflict:block_vs_low_change")
+                return "review", "review", "low_change_conflict", flags
+            if not occlusion_clue and conf < 0.85:
+                flags.append("weak_occlusion_evidence")
+                return "review", "review", "weak_phys_evidence", flags
+            if occlusion_clue:
+                flags.append("phys_corroborated")
+            return "遮挡", "alarm", None, flags
+        return "review", "review", None, flags
+
+    # 4. 模型判屏蔽
+    if name == "屏蔽":
+        if conf >= 0.55 and margin >= 0.15:
+            if very_low_change:
+                flags.append("conflict:shield_vs_low_change")
+                return "review", "review", "low_change_conflict", flags
+            if shield_clue:
+                flags.append("phys_corroborated")
+            elif conf < 0.70:
+                flags.append("weak_shield_evidence")
+                return "review", "review", "weak_phys_evidence", flags
+            return "屏蔽", "alarm", None, flags
+        return "review", "review", None, flags
+
+    return "review", "review", None, flags
 
 
 class F04Onnx:
@@ -107,7 +234,7 @@ class F04Onnx:
     def __init__(self, path: str | Path = DEFAULT_ONNX):
         import onnxruntime as ort
         if not Path(path).is_file():
-            raise FileNotFoundError(f"F04 ONNX 不存在: {path}")
+            raise FileNotFoundError(f"ONNX 模型不存在: {path}")
         self.session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
         self.kind = "onnx"
@@ -130,22 +257,24 @@ class F04Rknn:
     def __init__(self, path: str | Path = DEFAULT_RKNN, core_mask=None):
         from rknnlite.api import RKNNLite
         if not Path(path).is_file():
-            raise FileNotFoundError(f"F04 RKNN 不存在: {path}")
+            raise FileNotFoundError(f"RKNN 模型不存在: {path}")
         self.model = RKNNLite(verbose=False)
         if self.model.load_rknn(str(path)) != 0:
-            raise RuntimeError("F04 RKNN load failed")
+            self.model.release()
+            raise RuntimeError(f"RKNN 加载失败: {path}")
         if core_mask is None:
             core_mask = RKNNLite.NPU_CORE_AUTO
         if self.model.init_runtime(core_mask=core_mask) != 0:
             self.model.release()
-            raise RuntimeError("F04 RKNN init_runtime failed")
+            raise RuntimeError("RKNN init_runtime 失败")
         self.kind = "rknn"
 
     def predict(self, ref_crop, cur_crop):
         ref = cv2.cvtColor(cv2.resize(ref_crop, (INPUT_SIZE, INPUT_SIZE)), cv2.COLOR_BGR2RGB)
         cur = cv2.cvtColor(cv2.resize(cur_crop, (INPUT_SIZE, INPUT_SIZE)), cv2.COLOR_BGR2RGB)
-        inp = np.concatenate([ref, cur], axis=1)[None].astype(np.uint8)  # NHWC
-        out = self.model.inference(inputs=[inp], data_format=["nhwc"])[0]
+        x = np.ascontiguousarray(np.concatenate([ref, cur], axis=1)[None], dtype=np.uint8)
+        # 显式声明 NHWC：模型按 1x224x448 uint8 RGB NHWC 导出，不要依赖默认值。
+        out = self.model.inference(inputs=[x], data_format=["nhwc"])[0]
         return _softmax(np.asarray(out))
 
     def close(self):
@@ -156,9 +285,13 @@ class F04Service:
     """RKNN 优先、ONNX 回退的 F04 单帧比对服务。"""
 
     def __init__(self, rknn_model: str | Path = DEFAULT_RKNN,
-                 onnx_model: str | Path = DEFAULT_ONNX, backend: str = "auto"):
+                 onnx_model: str | Path = DEFAULT_ONNX, backend: str = "auto",
+                 evidence_gate: str = "shadow"):
         if backend not in ("auto", "rknn", "onnx"):
             raise ValueError("backend must be auto/rknn/onnx")
+        if evidence_gate not in ("shadow", "enforce", "off"):
+            raise ValueError("evidence_gate must be shadow/enforce/off")
+        self.evidence_gate = evidence_gate
         self.backend: Optional[str] = None
         self.engine = None
         self.error: Optional[str] = None
@@ -167,9 +300,12 @@ class F04Service:
                 self.engine = F04Rknn(rknn_model)
                 self.backend = "rknn"
             except Exception as exc:
+                # 显式指定 rknn 时必须报错，不能静默回退 ONNX 掩盖板端问题。
                 if backend == "rknn":
                     raise
                 self.error = f"rknn unavailable: {exc}"
+        elif backend == "rknn":
+            raise FileNotFoundError(f"F04 RKNN 不存在: {rknn_model}")
         if self.engine is None and backend in ("auto", "onnx"):
             self.engine = F04Onnx(onnx_model)
             self.backend = "onnx"
@@ -195,21 +331,22 @@ class F04Service:
         conf = float(p[label])
         margin = float(p[order[0]] - p[order[1]]) if len(order) > 1 else conf
         ev = evidence(ref_crop, cur_crop, align_meta)
-        near = (align_meta["aligned"] and ev["ssim"] >= 0.985 and ev["change_area_ratio"] <= 0.005)
-        if near:
-            status, decision = "正常", "normal"
-        elif not align_meta["aligned"]:
-            status, decision = "camera_moved", "review"
-        elif name == "正常":
-            status, decision = ("正常", "normal") if conf >= 0.45 and margin >= 0.08 else ("review", "review")
-        elif name in ("拆卸", "损毁"):
-            status, decision = ((name, "alarm") if conf >= 0.48 and margin >= 0.15 else ("review", "review"))
-        elif name == "遮挡":
-            status, decision = ((name, "alarm") if conf >= 0.75 and margin >= 0.20 else ("review", "review"))
-        elif name == "屏蔽":
-            status, decision = ((name, "alarm") if conf >= 0.55 and margin >= 0.15 else ("review", "review"))
-        else:
-            status, decision = "review", "review"
+        gate_status, gate_decision, override_tag, flags = fuse_decision(name, conf, margin, ev, align_meta)
+        if self.evidence_gate == "enforce":
+            status, decision = gate_status, gate_decision
+            would_override = None
+        elif self.evidence_gate == "shadow":
+            # 原阈值决策（与旧版一致），证据门只记录“本会如何改判”。
+            status, decision = _threshold_decision(name, conf, margin, ev, align_meta)
+            would_override = ({"status": gate_status, "decision": gate_decision,
+                               "override": override_tag}
+                              if (gate_status, gate_decision) != (status, decision) else None)
+            override_tag = "near_identical" if status == "正常" and ev["ssim"] >= 0.985 and ev["change_area_ratio"] <= 0.005 and align_meta.get("aligned") else None
+        else:  # off
+            status, decision = _threshold_decision(name, conf, margin, ev, align_meta)
+            would_override = None
+            flags = []
+            override_tag = "near_identical" if status == "正常" and ev["ssim"] >= 0.985 and ev["change_area_ratio"] <= 0.005 and align_meta.get("aligned") else None
         event, level = EVENT.get(status, ("F04_REVIEW", "low"))
         return {
             "status": status,
@@ -223,7 +360,10 @@ class F04Service:
             "event": event,
             "level": level,
             "evidence": ev,
-            "override": "near_identical" if near else None,
+            "evidence_flags": flags,
+            "evidence_gate": self.evidence_gate,
+            "would_override": would_override,
+            "override": override_tag,
             "meta": meta or {},
         }
 
@@ -237,7 +377,7 @@ class F04Service:
 
 
 class ReferenceBank:
-    """动态参考库：正常参考图新增/删除后立即生效，模型不重训。"""
+    """动态参考库：正常参考图新增/删除后立即生效，并缓存 ORB 特征提升选图速度。"""
 
     def __init__(self, index_path: str | Path, refs_dir: str | Path | None = None, max_refs: int = 30):
         self.index = Path(index_path)
@@ -245,6 +385,7 @@ class ReferenceBank:
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_refs = max_refs
         self.entries: List[dict] = []
+        self._feat_cache: Dict[str, tuple] = {}
         self.lock = threading.Lock()
         if self.index.exists():
             self.load()
@@ -255,6 +396,7 @@ class ReferenceBank:
             self.entries = [e for e in data.get("entries", []) if Path(e["path"]).is_file()]
         except Exception:
             self.entries = []
+        self._feat_cache.clear()
         return self
 
     def save(self):
@@ -278,6 +420,9 @@ class ReferenceBank:
                      "meta": meta or {}, "added_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
             self.entries.append(entry)
             if len(self.entries) > self.max_refs:
+                evicted = self.entries[:-self.max_refs]
+                for old in evicted:
+                    self._feat_cache.pop(old["id"], None)
                 self.entries = self.entries[-self.max_refs:]
             self.save()
             return entry
@@ -287,6 +432,7 @@ class ReferenceBank:
             keep = []
             for e in self.entries:
                 if e["id"] == ref_id:
+                    self._feat_cache.pop(ref_id, None)
                     try:
                         Path(e["path"]).unlink(missing_ok=True)
                     except Exception:
@@ -300,34 +446,46 @@ class ReferenceBank:
         return [{"id": e["id"], "file": e["file"], "meta": e.get("meta", {}),
                  "added_at": e.get("added_at", "")} for e in self.entries]
 
+    def _get_entry_features(self, entry: dict):
+        eid = entry["id"]
+        if eid not in self._feat_cache:
+            img = imread_unicode(entry["path"])
+            if img is None:
+                self._feat_cache[eid] = (None, None)
+            else:
+                kp, desc, _ = extract_orb_features(img, nfeatures=2000, work_width=480, use_clahe=True)
+                self._feat_cache[eid] = (kp, desc)
+        return self._feat_cache[eid]
+
     @staticmethod
-    def _orb_score(ref_path, cur_path) -> int:
-        ref, cur = imread_unicode(ref_path), imread_unicode(cur_path)
-        if ref is None or cur is None:
-            return 0
-        h = 480
-        ref = cv2.resize(ref, (int(ref.shape[1] * h / ref.shape[0]), h))
-        cur = cv2.resize(cur, (int(cur.shape[1] * h / cur.shape[0]), h))
-        orb = cv2.ORB_create(nfeatures=2000)
-        _, d1 = orb.detectAndCompute(cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY), None)
-        _, d2 = orb.detectAndCompute(cv2.cvtColor(cur, cv2.COLOR_BGR2GRAY), None)
-        if d1 is None or d2 is None:
-            return 0
-        knn = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(d1, d2, k=2)
-        return sum(1 for m, n in knn if m.distance < 0.75 * n.distance)
+    def _match_score(d_ref, d_cur, n_kp_cur: int) -> float:
+        if d_ref is None or d_cur is None or n_kp_cur <= 0:
+            return 0.0
+        knn = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(d_ref, d_cur, k=2)
+        good = sum(1 for pair in knn if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance)
+        # good 可超过 len(d_cur)（多对一匹配），分母用查询集大小并 clip，保证 ∈[0,1]。
+        return float(min(good / max(len(d_ref), 1), 1.0))
 
     def select(self, current_path: str | Path, meta: Optional[dict] = None):
         if not self.entries:
             return None
+        cur_img = imread_unicode(current_path)
+        if cur_img is None:
+            return None
+        kp_cur, d_cur, _ = extract_orb_features(cur_img, nfeatures=2000, work_width=480, use_clahe=True)
+        n_kp_cur = len(kp_cur) if kp_cur is not None else 0
+
         meta = meta or {}
-        best, best_score = None, -1
-        for e in self.entries:
-            score = float(self._orb_score(e["path"], current_path))
+        best, best_score = None, -1.0
+        for e in list(self.entries):  # 快照迭代，避免与 add/remove 并发冲突
+            _, d_ref = self._get_entry_features(e)
+            # 归一化匹配率 ∈ [0, 1]，元数据加分与匹配率同量级避免淹没视觉相似度
+            score = self._match_score(d_ref, d_cur, n_kp_cur)
             em = e.get("meta") or {}
             if meta.get("time") and em.get("time") == meta["time"]:
-                score += 25
+                score += 0.15
             if meta.get("weather") and em.get("weather") == meta["weather"]:
-                score += 15
+                score += 0.08
             if score > best_score:
                 best, best_score = e, score
         return best
@@ -374,6 +532,8 @@ def main() -> int:
     ap.add_argument("--meta", default=None, help='JSON，如 {"time":"morning","weather":"sunny"}')
     ap.add_argument("--update-if-normal", action="store_true", help="判正常且高置信时自动入库")
     ap.add_argument("--update-threshold", type=float, default=0.60)
+    ap.add_argument("--evidence-gate", choices=["shadow", "enforce", "off"], default="shadow",
+                    help="物理证据门：shadow 只记录（默认）/ enforce 降级 review / off 关闭")
     ap.add_argument("--out", default=None, help="输出 JSON 路径")
     args = ap.parse_args()
     meta = json.loads(args.meta) if args.meta else {}
@@ -401,23 +561,26 @@ def main() -> int:
         ref_path = entry["path"]
         meta = {**entry.get("meta", {}), **meta}
 
-    svc = F04Service(args.rknn_model, args.onnx_model, backend=args.backend)
+    svc = F04Service(args.rknn_model, args.onnx_model, backend=args.backend,
+                     evidence_gate=args.evidence_gate)
     try:
         result = svc.compare_paths(ref_path, args.current, meta)
         result["backend"] = svc.backend
         if args.update_if_normal and bank is not None:
+            # 自动入库必须同时满足画面变化小，否则异常帧会污染参考库。
             if (result["status"] == "正常" and result["confidence"] >= args.update_threshold
                     and result["margin"] >= 0.15 and result["evidence"]["ssim"] >= 0.55
                     and result["evidence"]["change_area_ratio"] <= 0.30):
                 bank.add(args.current, meta)
                 result["bank_updated"] = True
+                result["reference_updated"] = True  # 新名字段，bank_updated 保留兼容
+        text = json.dumps(result, ensure_ascii=False, indent=2)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(text, encoding="utf-8")
+        print(text)
     finally:
         svc.close()
-    text = json.dumps(result, ensure_ascii=False, indent=2)
-    if args.out:
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out).write_text(text, encoding="utf-8")
-    print(text)
     return 0
 
 
