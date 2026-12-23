@@ -45,3 +45,35 @@ README_RK3588_部署与集成.md
 ## 部署
 
 见 [README_RK3588_部署与集成.md](README_RK3588_部署与集成.md)。Python 3.8+，依赖见 `requirements.txt`；RK3588 上 rknnlite 需用与 librknnrt.so 匹配的 Rockchip wheel（非 PyPI）。
+
+## 2026-12-23 优化（审查合并外部改进代码）
+
+在保持现有模型契约不变的前提下合并了一轮改进，默认行为与旧版一致：
+
+**F04**
+- 配准升级：CLAHE 光照归一化 + 背景掩膜 ORB（终端被遮挡/拆卸/锡纸覆盖时不污染单应矩阵，
+  背景纹理不足自动回退全图）+ USAC_MAGSAC + 单应矩阵几何校验（凸性/朝向/尺度/面积比，
+  畸变配准直接判对齐失败进 review，不再把错位当损毁）。
+- 物理证据接入决策层 `fuse_decision`：新增高亮低饱和比例增量、饱和度下降等屏蔽线索；
+  模型与证据冲突时只降级为 review、绝不升级出新告警。证据阈值未经实船校准，
+  默认 `evidence_gate="shadow"` 只记录 `evidence_flags`/`would_override` 不改判，
+  影子运行统计无误后再切 `enforce`（CLI `--evidence-gate`）。
+- ReferenceBank 缓存参考图 ORB 描述子，选图改归一化匹配率 + 时段/天气加分。
+
+**F05**
+- 新增作业段切分工具（停泊/作业/航渡，`segment_track`/`extract_operation_track`）；
+  推理侧 `operation_only` 默认关闭——现网模型按整段轨迹特征训练，demo 上开启后
+  围网置信度明显下降，须按作业段特征重训验证后再启用。
+- 新增多模型集成训练 `f05/f05_train_ensemble.py`（LightGBM+CatBoost+XGBoost，
+  按船分组 CV、OOF 优化融合权重、温度缩放校准，原生格式无 pickle）；
+  推理侧自动识别集成目录/`ensemble_meta.json`，旧单模型与 pkl 完全兼容。
+  训练依赖为可选依赖，板端不需要装。
+- 特征契约不变：`extract_features` 仍输出全部 128 维（含 3 个重复特征，
+  现网 `model_best.txt` 需要）；重复特征只在集成训练时剔除（125 维）。
+
+**验证**：全部文件 py_compile + Python 3.8 语法检查通过；F05 demo 6 条轨迹
+预测与旧版逐条一致（拖/围/刺各 2，许可证有效期内均 normal）；
+F04 ONNX 同图/平移/合成遮挡/锡纸路径跑通（背景掩膜配准成功）；
+融合门控 20 项自测通过；集成训练→推理契约用合成数据冒烟通过（仅 LightGBM，
+CatBoost/XGBoost 未在本机验证）。RKNN 板端未实测，证据门与作业段模式
+均需实船数据验证后再启用。
