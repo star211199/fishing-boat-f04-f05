@@ -1,0 +1,11 @@
+{
+  "license_id": "DEMO-01",
+  "vessel_id": "1",
+  "types": [
+    "拖网"
+  ],
+  "valid_from": "2017-01-01",
+  "valid_to": "2022-12-31",
+  "area": "东海",
+  "min_mesh_mm": 50
+}
