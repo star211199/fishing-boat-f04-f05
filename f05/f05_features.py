@@ -11,12 +11,17 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 from scipy.spatial import ConvexHull
 from scipy.stats import kurtosis, skew
+
+# 训练新模型时建议剔除的重复/共线特征（仅训练侧使用）。
+# 注意：extract_features 仍必须输出这 3 列——现有 model_best.txt 的
+# 128 维特征契约包含它们，删掉会让现网模型直接缺特征报错。
+REMOVED_DUPLICATE_FEATURES = ("sinuosity_paper", "v_skew", "v_kurtosis")
 
 SPEED_BINS = np.array([-0.001, 0.85, 2.17, 5.18, 12.0, np.inf])
 
@@ -530,3 +535,183 @@ def features_frame(df: pd.DataFrame, ship_col: str = "ship", year: int = 2020) -
         f["ship"] = ship
         rows.append(f)
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# 作业段切分（停泊 / 航渡 / 作业）
+# ---------------------------------------------------------------------------
+def _smooth_states(states: np.ndarray, window: int = 3) -> np.ndarray:
+    """用奇数滑动窗口多数投票平滑单点速度噪声。"""
+    n = len(states)
+    w = max(1, int(window))
+    if w % 2 == 0:
+        w += 1
+    if w == 1 or n < w:
+        return states.copy()
+    half = w // 2
+    out = states.copy()
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        vals, counts = np.unique(states[lo:hi], return_counts=True)
+        out[i] = vals[int(np.argmax(counts))]
+    return out
+
+
+def _merge_short_runs(states: np.ndarray, min_points: int = 3) -> np.ndarray:
+    """将短于 min_points 的碎片状态并入相邻主状态（单点抖动抑制）。"""
+    out = states.copy()
+    n = len(out)
+    if min_points <= 1 or n <= min_points:
+        return out
+    changed = True
+    iters = 0
+    while changed and iters < 5:
+        changed = False
+        iters += 1
+        i = 0
+        while i < n:
+            j = i + 1
+            while j < n and out[j] == out[i]:
+                j += 1
+            run_len = j - i
+            if run_len < min_points:
+                left = out[i - 1] if i > 0 else None
+                right = out[j] if j < n else None
+                if left is not None and right is not None:
+                    fill = left if left == right else left
+                elif left is not None:
+                    fill = left
+                elif right is not None:
+                    fill = right
+                else:
+                    fill = out[i]
+                if fill != out[i]:
+                    out[i:j] = fill
+                    changed = True
+            i = j
+    return out
+
+
+def segment_track(
+    df: pd.DataFrame,
+    stop_speed: float = 0.85,
+    transit_speed: float = 6.0,
+    smooth_window: int = 3,
+    min_segment_points: int = 3,
+) -> pd.DataFrame:
+    """将清洗后的轨迹切分为三类状态：stopped（停泊）、operation（作业）、transit（航渡）。
+
+    新增列：
+    - seg_state: "stopped" | "operation" | "transit"
+    - seg_id: 连续同状态段编号（从 0 开始）
+    """
+    if df is None or len(df) == 0:
+        raise ValueError("轨迹为空")
+    d = df.sort_values("t").reset_index(drop=True).copy()
+    v = d["v"].astype(float).to_numpy()
+
+    # 编码：0=stopped, 1=operation, 2=transit
+    codes = np.ones(len(v), dtype=int)
+    codes[v < float(stop_speed)] = 0
+    codes[v >= float(transit_speed)] = 2
+
+    codes = _smooth_states(codes, window=smooth_window)
+    codes = _merge_short_runs(codes, min_points=min_segment_points)
+
+    label_map = {0: "stopped", 1: "operation", 2: "transit"}
+    d["seg_state"] = [label_map[int(c)] for c in codes]
+
+    seg_ids = np.zeros(len(codes), dtype=int)
+    for i in range(1, len(codes)):
+        seg_ids[i] = seg_ids[i - 1] + (1 if codes[i] != codes[i - 1] else 0)
+    d["seg_id"] = seg_ids
+    return d
+
+
+def summarize_segments(df_seg: pd.DataFrame) -> Dict[str, Any]:
+    """统计停泊/作业/航渡各状态的点数、时长（小时）与占比。"""
+    if "seg_state" not in df_seg.columns:
+        raise ValueError("请先调用 segment_track")
+    # t 可能是 datetime64[ns/us/s] 或 epoch 秒；统一转 datetime64[s] 再取秒，
+    # 避免 astype("int64")/1e9 在非 ns 分辨率下算错时长。
+    t_sec = pd.to_datetime(df_seg["t"]).to_numpy(dtype="datetime64[s]").astype(np.int64).astype(float)
+    dt_h = np.zeros(len(df_seg), dtype=float)
+    if len(df_seg) > 1:
+        dt_h[1:] = np.maximum(np.diff(t_sec), 0.0) / 3600.0
+    total_h = float(dt_h.sum())
+    total_n = len(df_seg)
+    summary: Dict[str, Any] = {
+        "n_segments": int(df_seg["seg_id"].nunique()),
+        "total_points": int(total_n),
+        "total_duration_h": round(total_h, 3),
+        "states": {},
+    }
+    for st in ("stopped", "operation", "transit"):
+        mask = (df_seg["seg_state"] == st).to_numpy()
+        dur = float(dt_h[mask].sum())
+        cnt = int(mask.sum())
+        summary["states"][st] = {
+            "points": cnt,
+            "point_ratio": round(cnt / max(total_n, 1), 4),
+            "duration_h": round(dur, 3),
+            "duration_ratio": round(dur / max(total_h, 1e-9), 4) if total_h > 0 else 0.0,
+        }
+    return summary
+
+
+def extract_operation_track(
+    df: pd.DataFrame,
+    stop_speed: float = 0.85,
+    transit_speed: float = 6.0,
+    smooth_window: int = 3,
+    min_segment_points: int = 3,
+    include_brief_stops: bool = True,
+    max_brief_stop_h: float = 1.0,
+    min_op_points: int = 12,
+    min_op_duration_h: float = 1.5,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """过滤港内停靠和高速航渡段，提取用于分类的作业子轨迹。
+
+    - include_brief_stops=True 时保留夹在作业段之间、时长不超过 max_brief_stop_h 的短时漂流/停顿
+      （避免误删刺网、张网作业中的真实低速点）。
+    - 若过滤后作业点过少或时长过短，自动回退到完整轨迹并在 info["fallback_full"] 标记为 True。
+    """
+    d_seg = segment_track(
+        df,
+        stop_speed=stop_speed,
+        transit_speed=transit_speed,
+        smooth_window=smooth_window,
+        min_segment_points=min_segment_points,
+    )
+    info = summarize_segments(d_seg)
+
+    keep = (d_seg["seg_state"] == "operation").to_numpy().copy()
+    if include_brief_stops and d_seg["seg_id"].nunique() >= 3:
+        seg_ids = sorted(d_seg["seg_id"].unique().tolist())
+        for idx in range(1, len(seg_ids) - 1):
+            sid = seg_ids[idx]
+            prev_st = d_seg.loc[d_seg["seg_id"] == seg_ids[idx - 1], "seg_state"].iloc[0]
+            next_st = d_seg.loc[d_seg["seg_id"] == seg_ids[idx + 1], "seg_state"].iloc[0]
+            m = (d_seg["seg_id"] == sid).to_numpy()
+            cur_st = d_seg.loc[m, "seg_state"].iloc[0]
+            if cur_st == "stopped" and prev_st == "operation" and next_st == "operation":
+                t_sub = d_seg.loc[m, "t"]
+                dur_h = (t_sub.max() - t_sub.min()).total_seconds() / 3600.0
+                if dur_h <= max_brief_stop_h:
+                    keep |= m
+
+    d_op = d_seg.loc[keep].reset_index(drop=True)
+    op_dur_h = (
+        (d_op["t"].max() - d_op["t"].min()).total_seconds() / 3600.0
+        if len(d_op) >= 2 else 0.0
+    )
+    if len(d_op) < min_op_points or op_dur_h < min_op_duration_h:
+        info["fallback_full"] = True
+        info["selected_points"] = int(len(d_seg))
+        return d_seg, info
+
+    info["fallback_full"] = False
+    info["selected_points"] = int(len(d_op))
+    info["selected_duration_h"] = round(float(op_dur_h), 3)
+    return d_op, info

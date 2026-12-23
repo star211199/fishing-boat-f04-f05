@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""F05 轨迹分类 + L01 许可证比对推理接口（独立部署版）。
+"""F05 轨迹分类 + L01 许可证比对推理接口（P0 升级版，独立部署）。
 
-默认加载同目录 model/model_best.txt（LightGBM 原生模型）+ model_meta.json，
-不依赖 scikit-learn/joblib；也可用 --model 指定旧版 model_best.pkl。
+支持三种模型格式（自动识别，完全兼容旧版）：
+1. 新版多模型集成目录或 ensemble_meta.json（LightGBM + CatBoost + XGBoost + Temperature Scaling 校准）。
+2. 原版 LightGBM 原生模型 model_best.txt + model_meta.json（默认回退）。
+3. 旧版 joblib bundle model_best.pkl。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -19,7 +22,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from f05_features import extract_features, prepare_track  # noqa: E402
+from f05_features import extract_features, extract_operation_track, prepare_track  # noqa: E402
 from f05_license_rules import (  # noqa: E402
     Decision, License, LicenseRuleEngine, Prediction, RuleConfig,
     evaluate_once,
@@ -29,6 +32,15 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_MODEL = ROOT / "model" / "model_best.txt"
 DEFAULT_META = ROOT / "model" / "model_meta.json"
 DEFAULT_CONFIG = ROOT / "config" / "f05_license_rules.json"
+EPS = 1e-12
+
+
+def _apply_temperature(probs: np.ndarray, temperature: float) -> np.ndarray:
+    p = np.clip(np.asarray(probs, dtype=np.float64), EPS, 1.0)
+    z = np.log(p) / max(float(temperature), 1e-3)
+    z = z - z.max(axis=1, keepdims=True)
+    e = np.exp(z)
+    return e / np.clip(e.sum(axis=1, keepdims=True), EPS, None)
 
 
 class _BoosterProba:
@@ -42,13 +54,104 @@ class _BoosterProba:
         return np.atleast_2d(p)
 
 
+class _EnsembleProba:
+    """加载原生多模型集成（lgb/cat/xgb）并执行加权融合 + 温度缩放校准。"""
+
+    def __init__(self, meta_path: Path):
+        self.meta_path = meta_path
+        self.model_dir = meta_path.parent
+        self.meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        for key in ("features", "classes", "models", "weights"):
+            if key not in self.meta:
+                raise ValueError(f"ensemble_meta.json 缺少字段: {key}")
+        self.features = list(self.meta["features"])
+        self.classes = list(self.meta["classes"])
+        if not self.features or len(self.classes) < 2:
+            raise ValueError("ensemble_meta.json 的 features/classes 不合法")
+        self.model_version = str(self.meta.get("model_version", "f05_ensemble_v1"))
+        self.weights: Dict[str, float] = {k: float(v) for k, v in self.meta["weights"].items()}
+        self.temperature = float(self.meta.get("temperature", 1.0))
+        self.models: Dict[str, Any] = {}
+        self.last_breakdown: Dict[str, Dict[str, float]] = {}
+        self._lock = threading.Lock()  # last_breakdown 是共享状态，并发预测需串行化
+
+        for name, rel_file in self.meta["models"].items():
+            fpath = self.model_dir / rel_file
+            if not fpath.is_file():
+                raise FileNotFoundError(f"集成子模型不存在: {fpath}")
+            if name == "lgb":
+                import lightgbm as lgb
+                self.models[name] = _BoosterProba(lgb.Booster(model_file=str(fpath)))
+            elif name == "cat":
+                from catboost import CatBoostClassifier
+                cb = CatBoostClassifier()
+                cb.load_model(str(fpath))
+                self.models[name] = cb
+            elif name == "xgb":
+                import xgboost as xgb
+                xm = xgb.XGBClassifier()
+                xm.load_model(str(fpath))
+                self.models[name] = xm
+            else:
+                raise ValueError(f"不支持的集成子模型类型: {name}")
+
+        w_sum = sum(self.weights.get(k, 0.0) for k in self.models)
+        if w_sum <= 0:
+            raise ValueError("集成权重和必须大于 0")
+        self.weights = {k: self.weights.get(k, 0.0) / w_sum for k in self.models}
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        with self._lock:
+            blend = None
+            breakdown: Dict[str, Dict[str, float]] = {}
+            for name, model in self.models.items():
+                p = np.atleast_2d(np.asarray(model.predict_proba(X), dtype=np.float64))
+                # 子模型类别数必须与 meta.classes 一致且顺序相同（训练侧 sorted 类别）；
+                # 不一致说明模型/meta 不配套，宁可报错也不能错位融合。
+                if p.shape[1] != len(self.classes):
+                    raise ValueError(
+                        f"集成子模型 {name} 输出 {p.shape[1]} 类，与 meta.classes "
+                        f"{len(self.classes)} 类不一致，请检查模型与 ensemble_meta.json 是否配套")
+                p = np.clip(p, 0.0, None)
+                p = p / np.clip(p.sum(axis=1, keepdims=True), EPS, None)
+                w = self.weights[name]
+                blend = (w * p) if blend is None else (blend + w * p)
+                breakdown[name] = {str(c): round(float(p[0, i]), 6) for i, c in enumerate(self.classes)}
+            self.last_breakdown = breakdown
+            return _apply_temperature(blend, self.temperature)
+
+
 class F05Predictor:
-    """加载 LightGBM 模型，输出统一 Prediction dict。"""
+    """加载 LightGBM 单模型 / 多模型集成 / 旧版 pkl，输出统一 Prediction dict。"""
 
     def __init__(self, model_path: str | Path = DEFAULT_MODEL, model_version: str = "",
                  meta_path: str | Path | None = None) -> None:
         model_path = Path(model_path)
-        if model_path.suffix.lower() in (".txt", ".model"):
+        self.is_ensemble = False
+        self.temperature = 1.0
+
+        # 1. 自动识别新版集成目录或 ensemble_meta.json
+        if model_path.is_dir() and (model_path / "ensemble_meta.json").is_file():
+            model_path = model_path / "ensemble_meta.json"
+        _is_ensemble_json = False
+        if model_path.suffix.lower() == ".json":
+            if not model_path.is_file():
+                raise FileNotFoundError(f"模型文件不存在: {model_path}")
+            _meta_probe = json.loads(model_path.read_text(encoding="utf-8"))
+            _is_ensemble_json = isinstance(_meta_probe, dict) and "models" in _meta_probe and "weights" in _meta_probe
+            if not _is_ensemble_json:
+                raise ValueError(f"{model_path} 不是 ensemble_meta.json（需含 models/weights）；"
+                                 "单模型请传 model_best.txt，元数据用 --meta 指定")
+        if model_path.name == "ensemble_meta.json" or _is_ensemble_json:
+            ens = _EnsembleProba(model_path)
+            self.model = ens
+            self.features = ens.features
+            self.classes = ens.classes
+            self.model_version = model_version or ens.model_version
+            self.is_ensemble = True
+            self.temperature = ens.temperature
+        # 2. 原版 LightGBM txt 模型
+        elif model_path.suffix.lower() in (".txt", ".model"):
             import lightgbm as lgb
             meta_file = Path(meta_path) if meta_path else model_path.parent / "model_meta.json"
             if not meta_file.is_file():
@@ -57,7 +160,9 @@ class F05Predictor:
             self.features = list(meta["features"])
             self.classes = list(meta["classes"])
             self.model_version = model_version or str(meta.get("model_version", "")) or "f05_beidou_7k_v0"
+            self.temperature = float(meta.get("temperature", 1.0))
             self.model = _BoosterProba(lgb.Booster(model_file=str(model_path)))
+        # 3. 旧版 joblib bundle
         else:
             import joblib
             bundle = joblib.load(model_path)
@@ -85,8 +190,13 @@ class F05Predictor:
         missing = [c for c in self.features if c not in X.columns]
         if missing:
             raise ValueError(f"缺少模型特征 {len(missing)} 个，例如 {missing[:8]}；请用 f05_features.extract_features 重新生成")
-        proba = self.model.predict_proba(X[self.features].astype(float))
+        Xf = X[self.features].astype(float).replace([np.inf, -np.inf], np.nan)
+        proba = self.model.predict_proba(Xf)
+        if np.asarray(proba).shape[-1] != len(self.classes):
+            raise ValueError(f"模型输出类别数 {np.asarray(proba).shape[-1]} 与 classes {len(self.classes)} 不一致")
         p = np.asarray(proba[0], dtype=float)
+        if not self.is_ensemble and abs(self.temperature - 1.0) > 1e-6:
+            p = _apply_temperature(p[None], self.temperature)[0]
         order = np.argsort(p)[::-1]
         pred = str(self.classes[int(order[0])])
         probs = {str(c): float(p[i]) for i, c in enumerate(self.classes)}
@@ -96,7 +206,7 @@ class F05Predictor:
         dur_raw = duration_h if duration_h is not None else X.iloc[0].get("duration_h", 0.0)
         n = 0 if pd.isna(n_raw) else int(n_raw)
         dur = 0.0 if pd.isna(dur_raw) else float(dur_raw)
-        return {
+        out = {
             "ship": str(ship if ship is not None else X.iloc[0].get("ship", "")),
             "pred": pred,
             "probs": {k: round(v, 6) for k, v in probs.items()},
@@ -107,17 +217,33 @@ class F05Predictor:
             "window_start": window_start,
             "window_end": window_end,
             "model_version": self.model_version,
+            "calibrated": abs(self.temperature - 1.0) > 1e-6 or self.is_ensemble,
         }
+        if self.is_ensemble:
+            out["model_breakdown"] = self.model.last_breakdown
+        return out
 
-    def predict_track(self, track: pd.DataFrame, ship: Optional[str] = None, year: int = 2020) -> Dict[str, Any]:
+    def predict_track(self, track: pd.DataFrame, ship: Optional[str] = None, year: int = 2020,
+                      operation_only: bool = False) -> Dict[str, Any]:
+        """operation_only=True 时先切作业段再提特征（默认 False，与现网模型训练分布一致）。
+
+        注意：现有 model_best.txt 是在整段轨迹特征上训练的，作业段特征分布不同，
+        未用作业段特征重训/验证前不要在生产打开此开关；它为后续重训预留。
+        """
         d = prepare_track(track, ship=ship, year=year)
+        seg_info = None
+        if operation_only:
+            d, seg_info = extract_operation_track(d)
         f = extract_features(d)
         X = pd.DataFrame([f])
         sid = str(d["ship"].iloc[0]) if "ship" in d.columns else (str(ship) if ship is not None else "")
-        return self.predict_features(
+        out = self.predict_features(
             X, ship=sid, n_points=int(f["n_points"]), duration_h=float(f["duration_h"]),
             window_start=d["t"].min().isoformat(), window_end=d["t"].max().isoformat(),
         )
+        if seg_info is not None:
+            out["segment_info"] = seg_info
+        return out
 
 
 class F05Service:
@@ -138,8 +264,9 @@ class F05Service:
         year: int = 2020,
         now: Optional[datetime] = None,
         stream: bool = False,
+        operation_only: bool = False,
     ) -> Dict[str, Any]:
-        pred = self.predictor.predict_track(track, ship=ship, year=year)
+        pred = self.predictor.predict_track(track, ship=ship, year=year, operation_only=operation_only)
         return self._evaluate(pred, license, now=now, stream=stream)
 
     def evaluate_features(
@@ -164,12 +291,15 @@ class F05Service:
         pred_obj = Prediction.from_dict(pred)
         decision: Decision = evaluate_once(pred_obj, lic, self.cfg, now=now)
         events = self.engine.update(pred_obj, lic, now) if stream else []
-        return {
+        out = {
             "prediction": pred_obj.to_dict(),
             "license": lic.to_dict(),
             "decision": decision.to_dict(),
             "events": events,
         }
+        if "model_breakdown" in pred:
+            out["model_breakdown"] = pred["model_breakdown"]
+        return out
 
 
 def _read_track(path: str) -> pd.DataFrame:
@@ -193,8 +323,9 @@ def _read_license(path: str) -> Dict[str, Any]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="F05 轨迹分类 + 许可证比对")
-    ap.add_argument("--model", default=str(DEFAULT_MODEL), help="model_best.txt 或旧版 model_best.pkl")
+    ap = argparse.ArgumentParser(description="F05 轨迹分类（单模型/多模型集成）+ 许可证比对")
+    ap.add_argument("--model", default=str(DEFAULT_MODEL),
+                    help="model_best.txt、model_best.pkl、ensemble_meta.json 或集成模型目录")
     ap.add_argument("--meta", default=str(DEFAULT_META), help="txt 模型对应的 model_meta.json")
     ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="许可证规则 JSON")
     ap.add_argument("--track-csv", help="原始轨迹 CSV/parquet（time/v/d + x,y 或 lon,lat）")
@@ -204,6 +335,8 @@ def main() -> int:
     ap.add_argument("--year", type=int, default=2020, help="MMDD 时间缺省年份")
     ap.add_argument("--now", help="评估日期 ISO，如 2026-12-08")
     ap.add_argument("--stream", action="store_true", help="使用连续确认/冷却引擎（单次调用通常不出事件）")
+    ap.add_argument("--operation-only", action="store_true",
+                    help="先切作业段再提特征（实验性：现网模型未按作业段特征训练，默认关闭）")
     ap.add_argument("--out", help="结果 JSON 输出路径")
     args = ap.parse_args()
 
@@ -215,7 +348,7 @@ def main() -> int:
 
     if args.track_csv:
         result = svc.evaluate_track(_read_track(args.track_csv), lic, ship=args.ship, year=args.year,
-                                     now=now, stream=args.stream)
+                                     now=now, stream=args.stream, operation_only=args.operation_only)
     else:
         df = _read_track(args.features_csv)
         if len(df) > 1:
